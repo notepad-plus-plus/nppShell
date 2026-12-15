@@ -190,31 +190,34 @@ void ResetAclPermissionsOnApplicationFolder()
     aclHelper.ResetAcl(applicationPath);
 }
 
-Package GetSparsePackage()
+// Returns the sparse package if it is registered for the current user, or NULL if it is not.
+// Throws if the package list cannot be read, so a failed lookup is never mistaken for "not registered".
+Package FindSparsePackage()
 {
     PackageManager packageManager;
-    IIterable<Package> packages;
 
-    try
+    for (const Package& package : packageManager.FindPackagesForUser(L""))
     {
-        packages = packageManager.FindPackagesForUser(L"");
-    }
-    catch (winrt::hresult_error)
-    {
-        return NULL;
-    }
-
-    for (const Package& package : packages)
-    {
-        if (package.Id().Name() != SparsePackageName)
+        if (package.Id().Name() == SparsePackageName)
         {
-            continue;
+            return package;
         }
-
-        return package;
     }
 
     return NULL;
+}
+
+// Same as FindSparsePackage, but treats a failed lookup as "not registered" instead of throwing.
+Package GetSparsePackage()
+{
+    try
+    {
+        return FindSparsePackage();
+    }
+    catch (...)
+    {
+        return NULL;
+    }
 }
 
 HRESULT NppShell::Installer::RegisterSparsePackage()
@@ -398,22 +401,35 @@ HRESULT NppShell::Installer::Uninstall()
     return S_OK;
 }
 
-void EnsureRegistrationOnCurrentUserWorker()
+void EnsureRegistrationOnCurrentUserWorker() noexcept
 {
-    // Initialize the WinRT apartment.
-    winrt::init_apartment();
-
-    // Get the package to check if it is already installed for the current user.
-    Package existingPackage = GetSparsePackage();
-
-    if (existingPackage == NULL)
+    // This runs on a detached thread inside explorer.exe. An exception escaping a thread calls
+    // std::terminate, which takes Explorer down with it, so nothing may be thrown out of here.
+    // The check is only a best-effort repair (the installer registers the package), so on any
+    // failure we simply give up and try again the next time the DLL is loaded.
+    // Seen in the wild: creating the PackageManager fails with 0x8007045A (ERROR_DLL_INIT_FAILED)
+    // when AppXDeploymentClient.dll refuses to load into a long-running Explorer.
+    try
     {
-        // The package is not installed for the current user - but we know that Notepad++ is.
-        // If it wasn't, this code wouldn't be running, so it is safe to just register the package.
-        RegisterSparsePackage();
+        // Initialize the WinRT apartment.
+        winrt::init_apartment();
 
-        // Finally we notify the shell that we have made changes, so it reloads the right click menu items.
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0);
+        // Get the package to check if it is already installed for the current user.
+        // If the lookup fails, it throws, so we never re-register just because we couldn't check.
+        Package existingPackage = FindSparsePackage();
+
+        if (existingPackage == NULL)
+        {
+            // The package is not installed for the current user - but we know that Notepad++ is.
+            // If it wasn't, this code wouldn't be running, so it is safe to just register the package.
+            RegisterSparsePackage();
+
+            // Finally we notify the shell that we have made changes, so it reloads the right click menu items.
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0);
+        }
+    }
+    catch (...)
+    {
     }
 }
 
